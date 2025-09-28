@@ -1,0 +1,546 @@
+-- Coloque este Script em ServerScriptService (nome sugerido: "LOKI_Admin_ServerOnly")
+-- Este script cria toda a infraestrutura do admin:
+-- 1) Cria um RemoteEvent em ReplicatedStorage (AdminActionEvent)
+-- 2) Cria/atualiza um LocalScript em StarterGui com a GUI (PC e Mobile)
+-- 3) Aplica o LocalScript imediatamente para jogadores já conectados
+-- 4) Garante o tratamento no servidor para as ações: kill, jail, unjail, freeze, unfreeze
+-- IMPORTANTE: Adicione seu UserId em AdminUserIds para ter permissão de usar os comandos.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StarterGui = game:GetService("StarterGui")
+
+-- Configure aqui os admins (substitua por seus UserIds)
+local AdminUserIds = {7100282669
+    -- Exemplo: 12345678,
+}
+
+local EVENT_NAME = "AdminActionEvent"
+local CLIENT_SCRIPT_NAME = "LOKI_Admin_Client" -- nome do LocalScript que será criado em StarterGui
+
+-- Cria o RemoteEvent se não existir
+local adminEvent = ReplicatedStorage:FindFirstChild(EVENT_NAME)
+if not adminEvent then
+    adminEvent = Instance.new("RemoteEvent")
+    adminEvent.Name = EVENT_NAME
+    adminEvent.Parent = ReplicatedStorage
+    print("[LOKI Admin] RemoteEvent criado em ReplicatedStorage:", EVENT_NAME)
+end
+
+-- Função utilitária: verifica se jogador é admin
+local function isAdmin(player)
+    if not player then return false end
+    for _, id in ipairs(AdminUserIds) do
+        if player.UserId == id then
+            return true
+        end
+    end
+    return false
+end
+
+-- Encontra jogador pelo nome (case-insensitive exact ou startswith)
+local function findPlayerByName(name)
+    if not name or name == "" then return nil end
+    name = tostring(name):lower()
+    for _, p in pairs(Players:GetPlayers()) do
+        if p.Name:lower() == name then
+            return p
+        end
+    end
+    for _, p in pairs(Players:GetPlayers()) do
+        if p.Name:lower():sub(1, #name) == name then
+            return p
+        end
+    end
+    return nil
+end
+
+-- Tabelas para gerenciar estados
+local jailed = {}    -- [userId] = cageModel
+local frozen = {}    -- [userId] = {walkSpeed, jumpPower, anchoredParts = {...}}
+
+-- Cria uma jaula simples em torno do personagem
+local function createCageForCharacter(character)
+    if not character or not character:FindFirstChild("HumanoidRootPart") then return nil end
+    local hrp = character.HumanoidRootPart
+    local cage = Instance.new("Model")
+    cage.Name = "LOKI_JailCage"
+    local size = Vector3.new(6, 6, 6)
+    local pos = hrp.Position + Vector3.new(0, 3, 0)
+    local function makePart(sizeVec, cframe)
+        local p = Instance.new("Part")
+        p.Size = sizeVec
+        p.CFrame = cframe
+        p.Anchored = true
+        p.CanCollide = true
+        p.Material = Enum.Material.Metal
+        p.Transparency = 0.15
+        p.Parent = cage
+        return p
+    end
+
+    -- floor
+    makePart(Vector3.new(size.X, 0.5, size.Z), CFrame.new(pos - Vector3.new(0, size.Y/2 - 0.25, 0)))
+    -- ceiling
+    makePart(Vector3.new(size.X, 0.5, size.Z), CFrame.new(pos + Vector3.new(0, size.Y/2 - 0.25, 0)))
+    -- four walls
+    makePart(Vector3.new(0.5, size.Y, size.Z), CFrame.new(pos - Vector3.new(size.X/2 - 0.25, 0, 0)))
+    makePart(Vector3.new(0.5, size.Y, size.Z), CFrame.new(pos + Vector3.new(size.X/2 - 0.25, 0, 0)))
+    makePart(Vector3.new(size.X, size.Y, 0.5), CFrame.new(pos - Vector3.new(0, 0, size.Z/2 - 0.25)))
+    makePart(Vector3.new(size.X, size.Y, 0.5), CFrame.new(pos + Vector3.new(0, 0, size.Z/2 - 0.25)))
+
+    cage.Parent = workspace
+    return cage
+end
+
+-- Ações do admin (servidor)
+local function doKill(targetPlayer)
+    if not targetPlayer or not targetPlayer.Character then return end
+    local humanoid = targetPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        humanoid.Health = 0
+    end
+end
+
+local function doJail(targetPlayer)
+    if not targetPlayer or not targetPlayer.Character then return end
+    if jailed[targetPlayer.UserId] then return end
+    local character = targetPlayer.Character
+    local cage = createCageForCharacter(character)
+    if cage then
+        -- centraliza o HRP na jaula (opcional)
+        if character:FindFirstChild("HumanoidRootPart") then
+            character.HumanoidRootPart.CFrame = cage:GetModelCFrame()
+        end
+        jailed[targetPlayer.UserId] = cage
+    end
+end
+
+local function doUnJail(targetPlayer)
+    if not targetPlayer then return end
+    local cage = jailed[targetPlayer.UserId]
+    if cage and cage.Parent then
+        cage:Destroy()
+    end
+    jailed[targetPlayer.UserId] = nil
+end
+
+local function doFreeze(targetPlayer)
+    if not targetPlayer or not targetPlayer.Character then return end
+    if frozen[targetPlayer.UserId] then return end
+    local char = targetPlayer.Character
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        local store = {
+            walkSpeed = humanoid.WalkSpeed,
+            jumpPower = humanoid.JumpPower,
+            anchored = {}
+        }
+        for _, part in pairs(char:GetChildren()) do
+            if part:IsA("BasePart") then
+                store.anchored[part.Name] = part.Anchored
+                part.Anchored = true
+            end
+        end
+        humanoid.WalkSpeed = 0
+        humanoid.JumpPower = 0
+        frozen[targetPlayer.UserId] = store
+    end
+end
+
+local function doUnFreeze(targetPlayer)
+    if not targetPlayer or not targetPlayer.Character then return end
+    local store = frozen[targetPlayer.UserId]
+    if not store then return end
+    local char = targetPlayer.Character
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        humanoid.WalkSpeed = store.walkSpeed or 16
+        humanoid.JumpPower = store.jumpPower or 50
+    end
+    if store.anchored then
+        for name, anchoredValue in pairs(store.anchored) do
+            local part = char:FindFirstChild(name)
+            if part and part:IsA("BasePart") then
+                part.Anchored = anchoredValue
+            end
+        end
+    end
+    frozen[targetPlayer.UserId] = nil
+end
+
+-- Handler do RemoteEvent (servidor)
+adminEvent.OnServerEvent:Connect(function(player, action, targetName)
+    if not isAdmin(player) then
+        warn("AdminAction: Player " .. player.Name .. " tentou usar sem permissão.")
+        return
+    end
+
+    local targetPlayer
+    if tostring(targetName):lower() == "me" or targetName == "" then
+        targetPlayer = player
+    else
+        targetPlayer = findPlayerByName(tostring(targetName))
+    end
+
+    if action == "kill" then
+        doKill(targetPlayer)
+    elseif action == "jail" then
+        doJail(targetPlayer)
+    elseif action == "unjail" then
+        doUnJail(targetPlayer)
+    elseif action == "freeze" then
+        doFreeze(targetPlayer)
+    elseif action == "unfreeze" then
+        doUnFreeze(targetPlayer)
+    else
+        warn("AdminAction: ação desconhecida:", action)
+    end
+end)
+
+-- Limpeza ao sair do jogo
+Players.PlayerRemoving:Connect(function(player)
+    if jailed[player.UserId] then
+        if jailed[player.UserId].Parent then
+            jailed[player.UserId]:Destroy()
+        end
+        jailed[player.UserId] = nil
+    end
+    if frozen[player.UserId] then
+        frozen[player.UserId] = nil
+    end
+end)
+
+-- ===========================
+-- Cria/atualiza LocalScript em StarterGui (para gerar a GUI do lado cliente)
+-- Este LocalScript será automaticamente copiado para PlayerGui quando o jogador (re)spawnar.
+-- Também clonamos o LocalScript para os PlayerGui dos jogadores já conectados para efeito imediato.
+-- ===========================
+
+local clientSource = [[
+-- LocalScript criado automaticamente por LOKI_Admin_ServerOnly
+-- Este script roda no cliente e cria a GUI arrastável e responsiva (PC/Mobile)
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local EVENT_NAME = "]] .. EVENT_NAME .. [["
+local adminEvent = ReplicatedStorage:WaitForChild(EVENT_NAME)
+
+-- Evita múltiplas GUIs
+if player:FindFirstChild("PlayerGui") and player.PlayerGui:FindFirstChild("LOKIAdminGui") then
+    return
+end
+
+-- Cria ScreenGui
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "LOKIAdminGui"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = player:WaitForChild("PlayerGui")
+
+-- Main frame
+local frame = Instance.new("Frame")
+frame.Name = "MainFrame"
+frame.Size = UDim2.new(0, 320, 0, 220)
+frame.Position = UDim2.new(0.02, 0, 0.02, 0)
+frame.BackgroundColor3 = Color3.fromRGB(22,22,25)
+frame.BorderSizePixel = 0
+frame.AnchorPoint = Vector2.new(0, 0)
+frame.Parent = screenGui
+
+local stroke = Instance.new("UIStroke")
+stroke.Thickness = 1
+stroke.Color = Color3.fromRGB(60,60,70)
+stroke.Parent = frame
+
+-- Top bar (arrastar e toggle)
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, 32)
+topBar.Position = UDim2.new(0, 0, 0, 0)
+topBar.BackgroundColor3 = Color3.fromRGB(15,15,18)
+topBar.BorderSizePixel = 0
+topBar.Parent = frame
+topBar.ZIndex = 2
+
+local title = Instance.new("TextLabel")
+title.Name = "Title"
+title.Size = UDim2.new(0.7, -8, 1, 0)
+title.Position = UDim2.new(0, 8, 0, 0)
+title.BackgroundTransparency = 1
+title.Text = "LOKI Admin"
+title.TextSize = 16
+title.TextColor3 = Color3.fromRGB(200,200,205)
+title.Font = Enum.Font.GothamBold
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = topBar
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "Toggle"
+toggleBtn.Size = UDim2.new(0, 60, 0, 24)
+toggleBtn.Position = UDim2.new(1, -68, 0, 4)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(255, 95, 95)
+toggleBtn.BorderSizePixel = 0
+toggleBtn.Text = "Fechar"
+toggleBtn.TextColor3 = Color3.new(1,1,1)
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 14
+toggleBtn.Parent = topBar
+
+-- Conteúdo
+local content = Instance.new("Frame")
+content.Name = "Content"
+content.Size = UDim2.new(1, -12, 1, -44)
+content.Position = UDim2.new(0, 6, 0, 38)
+content.BackgroundTransparency = 1
+content.Parent = frame
+
+-- Target label e TextBox
+local targetLabel = Instance.new("TextLabel")
+targetLabel.Size = UDim2.new(0, 60, 0, 26)
+targetLabel.Position = UDim2.new(0, 0, 0, 0)
+targetLabel.BackgroundTransparency = 1
+targetLabel.Text = "Alvo:"
+targetLabel.TextColor3 = Color3.fromRGB(200,200,205)
+targetLabel.Font = Enum.Font.GothamSemibold
+targetLabel.TextSize = 14
+targetLabel.TextXAlignment = Enum.TextXAlignment.Left
+targetLabel.Parent = content
+
+local targetBox = Instance.new("TextBox")
+targetBox.Size = UDim2.new(0, 180, 0, 26)
+targetBox.Position = UDim2.new(0, 66, 0, 0)
+targetBox.PlaceholderText = "Digite nome ou 'me'"
+targetBox.Text = ""
+targetBox.ClearTextOnFocus = false
+targetBox.BackgroundColor3 = Color3.fromRGB(28,28,33)
+targetBox.TextColor3 = Color3.fromRGB(230,230,235)
+targetBox.Font = Enum.Font.Gotham
+targetBox.TextSize = 14
+targetBox.Parent = content
+
+-- Players list (scroll)
+local playersList = Instance.new("ScrollingFrame")
+playersList.Name = "PlayersList"
+playersList.Size = UDim2.new(0, 300, 0, 70)
+playersList.Position = UDim2.new(0, 0, 0, 32)
+playersList.BackgroundColor3 = Color3.fromRGB(18,18,22)
+playersList.BorderSizePixel = 0
+playersList.CanvasSize = UDim2.new(0, 0, 0, 0)
+playersList.Parent = content
+playersList.ScrollBarThickness = 6
+
+local uiListLayout = Instance.new("UIListLayout")
+uiListLayout.Padding = UDim.new(0, 6)
+uiListLayout.Parent = playersList
+
+local function refreshPlayersList()
+    for _, child in pairs(playersList:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+    local y = 6
+    for _, p in ipairs(Players:GetPlayers()) do
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -12, 0, 26)
+        btn.Position = UDim2.new(0, 6, 0, y)
+        btn.BackgroundColor3 = Color3.fromRGB(36,36,42)
+        btn.BorderSizePixel = 0
+        btn.Text = p.Name
+        btn.TextColor3 = Color3.fromRGB(220,220,225)
+        btn.Font = Enum.Font.Gotham
+        btn.TextSize = 14
+        btn.Parent = playersList
+
+        btn.MouseButton1Click:Connect(function()
+            targetBox.Text = p.Name
+        end)
+        y = y + 32
+    end
+    playersList.CanvasSize = UDim2.new(0, 0, 0, y)
+end
+
+Players.PlayerAdded:Connect(refreshPlayersList)
+Players.PlayerRemoving:Connect(refreshPlayersList)
+refreshPlayersList()
+
+-- Botões de ação
+local btnY = 116
+local function makeActionButton(actionName, x, text)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 92, 0, 34)
+    btn.Position = UDim2.new(0, x, 0, btnY)
+    btn.BackgroundColor3 = Color3.fromRGB(52,52,64)
+    btn.BorderSizePixel = 0
+    btn.Text = text
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 14
+    btn.TextColor3 = Color3.fromRGB(245,245,250)
+    btn.Parent = content
+
+    btn.MouseButton1Click:Connect(function()
+        local targetName = targetBox.Text
+        if targetName == "" then targetName = "me" end
+        adminEvent:FireServer(actionName, targetName)
+    end)
+end
+
+makeActionButton("kill", 0, "Kill")
+makeActionButton("jail", 104, "Jail")
+makeActionButton("unjail", 208, "UnJail")
+
+local freezeBtn = Instance.new("TextButton")
+freezeBtn.Size = UDim2.new(0, 150, 0, 34)
+freezeBtn.Position = UDim2.new(0, 0, 0, btnY + 44)
+freezeBtn.BackgroundColor3 = Color3.fromRGB(60,60,80)
+freezeBtn.BorderSizePixel = 0
+freezeBtn.Text = "Freeze"
+freezeBtn.Font = Enum.Font.GothamBold
+freezeBtn.TextSize = 14
+freezeBtn.TextColor3 = Color3.fromRGB(245,245,250)
+freezeBtn.Parent = content
+
+local unfreezeBtn = Instance.new("TextButton")
+unfreezeBtn.Size = UDim2.new(0, 150, 0, 34)
+unfreezeBtn.Position = UDim2.new(0, 154, 0, btnY + 44)
+unfreezeBtn.BackgroundColor3 = Color3.fromRGB(40,120,120)
+unfreezeBtn.BorderSizePixel = 0
+unfreezeBtn.Text = "UnFreeze"
+unfreezeBtn.Font = Enum.Font.GothamBold
+unfreezeBtn.TextSize = 14
+unfreezeBtn.TextColor3 = Color3.fromRGB(245,245,250)
+unfreezeBtn.Parent = content
+
+freezeBtn.MouseButton1Click:Connect(function()
+    local targetName = targetBox.Text
+    if targetName == "" then targetName = "me" end
+    adminEvent:FireServer("freeze", targetName)
+end)
+unfreezeBtn.MouseButton1Click:Connect(function()
+    local targetName = targetBox.Text
+    if targetName == "" then targetName = "me" end
+    adminEvent:FireServer("unfreeze", targetName)
+end)
+
+-- Credits
+local credits = Instance.new("TextLabel")
+credits.Size = UDim2.new(1, 0, 0, 20)
+credits.Position = UDim2.new(0, 0, 1, -24)
+credits.BackgroundTransparency = 1
+credits.Text = "Credits: LOKI"
+credits.TextColor3 = Color3.fromRGB(180,180,200)
+credits.Font = Enum.Font.GothamSemibold
+credits.TextSize = 12
+credits.Parent = frame
+
+-- Toggle behavior
+local open = true
+local function setOpen(state)
+    open = state
+    if open then
+        frame.Size = UDim2.new(0, 320, 0, 220)
+        toggleBtn.Text = "Fechar"
+    else
+        frame.Size = UDim2.new(0, 320, 0, 32)
+        toggleBtn.Text = "Abrir"
+    end
+end
+
+toggleBtn.MouseButton1Click:Connect(function()
+    setOpen(not open)
+end)
+setOpen(true)
+
+-- Dragging (suporta touch e mouse)
+local dragging = false
+local dragInput, dragStart, startPos
+
+local function update(input)
+    local delta = input.Position - dragStart
+    frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+end
+
+topBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = frame.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+
+topBar.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        dragInput = input
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and input == dragInput then
+        update(input)
+    end
+end)
+
+-- Inicialização suave
+frame.Size = UDim2.new(0, 320, 0, 32)
+wait(0.05)
+setOpen(true)
+]]
+
+-- Cria/atualiza LocalScript em StarterGui
+local existingClient = StarterGui:FindFirstChild(CLIENT_SCRIPT_NAME)
+if existingClient and existingClient:IsA("LocalScript") then
+    existingClient.Source = clientSource
+    print("[LOKI Admin] LocalScript atualizado em StarterGui:", CLIENT_SCRIPT_NAME)
+else
+    local localScript = Instance.new("LocalScript")
+    localScript.Name = CLIENT_SCRIPT_NAME
+    localScript.Source = clientSource
+    localScript.Parent = StarterGui
+    print("[LOKI Admin] LocalScript criado em StarterGui:", CLIENT_SCRIPT_NAME)
+end
+
+-- Função para garantir os jogadores já conectados recebam o LocalScript imediatamente
+local function giveClientScriptToPlayer(player)
+    if not player or not player:IsDescendantOf(game) then return end
+    local playerGui = player:FindFirstChild("PlayerGui")
+    if not playerGui then
+        -- aguarda PlayerGui se ainda não existir (normalmente existe)
+        playerGui = player:WaitForChild("PlayerGui", 5)
+        if not playerGui then return end
+    end
+
+    -- Evita múltiplos
+    if playerGui:FindFirstChild("LOKIAdminGui") then
+        return
+    end
+
+    -- Clona o LocalScript diretamente para o PlayerGui (assim roda imediatamente)
+    local starterLocal = StarterGui:FindFirstChild(CLIENT_SCRIPT_NAME)
+    if starterLocal and starterLocal:IsA("LocalScript") then
+        local clone = starterLocal:Clone()
+        -- Evitar nome duplicado do LocalScript em PlayerGui
+        clone.Parent = playerGui
+        -- O LocalScript criará a ScreenGui no cliente automaticamente
+    end
+end
+
+-- Aplica para jogadores já online
+for _, p in ipairs(Players:GetPlayers()) do
+    spawn(function()
+        giveClientScriptToPlayer(p)
+    end)
+end
+
+-- Aplica quando um novo jogador entra (assegura que receba o LocalScript)
+Players.PlayerAdded:Connect(function(player)
+    -- Dá um pequeno delay para garantir PlayerGui exista
+    player.CharacterAdded:Wait()
+    giveClientScriptToPlayer(player)
+end)
+
+print("[LOKI Admin] Instalação completa. Adicione seu UserId na tabela AdminUserIds para usar a interface.")
